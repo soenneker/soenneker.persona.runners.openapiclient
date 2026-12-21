@@ -19,16 +19,19 @@ using Soenneker.Utils.File.Abstract;
 using Soenneker.Utils.File.Download.Abstract;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Text.RegularExpressions;
 
 namespace Soenneker.Persona.Runners.OpenApiClient.Utils;
 
 ///<inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private const string _personaOpenApiRepositoryUrl = "https://github.com/persona-id/persona-openapi";
     private const string _personaOpenApiDefaultDocumentName = "openapi-bundled.json";
-    private static readonly Regex _datedFolderRegex = new(@"^\d{4}-\d{2}-\d{2}$", RegexOptions.Compiled);
 
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
@@ -83,9 +86,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "PersonaOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
-        await BuildAndPush(gitDirectory, cancellationToken)
+        await BuildAndPush(gitDirectory, srcDirectory, cancellationToken)
             .NoSync();
     }
 
@@ -113,15 +116,30 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         List<string> directories = await _directoryUtil.GetAllDirectories(repositoryDirectory, cancellationToken);
 
-        string? latestFolder = directories.Select(Path.GetFileName)
-                                          .Where(static folderName => !string.IsNullOrWhiteSpace(folderName) && _datedFolderRegex.IsMatch(folderName))
-                                          .OrderByDescending(static folderName => DateOnly.ParseExact(folderName!, "yyyy-MM-dd", CultureInfo.InvariantCulture))
-                                          .FirstOrDefault();
+        return SelectLatestFolder(directories)
+            ?? throw new InvalidOperationException("Could not resolve the latest Persona OpenAPI folder from the cloned repository.");
+    }
 
-        if (string.IsNullOrWhiteSpace(latestFolder))
-            throw new InvalidOperationException("Could not resolve the latest Persona OpenAPI folder from the cloned repository.");
+    private static string? SelectLatestFolder(List<string> directories)
+    {
+        ReadOnlySpan<char> latest = default;
+        foreach (string directory in directories)
+        {
+            ReadOnlySpan<char> name = Path.GetFileName(directory.AsSpan());
+            if (name.Length != 10 || name[4] != '-' || name[7] != '-')
+                continue;
 
-        return latestFolder;
+            // Ignore unrelated folders while retaining errors for malformed calendar dates.
+            if (!char.IsDigit(name[0]) || !char.IsDigit(name[1]) || !char.IsDigit(name[2]) || !char.IsDigit(name[3]) ||
+                !char.IsDigit(name[5]) || !char.IsDigit(name[6]) || !char.IsDigit(name[8]) || !char.IsDigit(name[9]))
+                continue;
+
+            _ = DateOnly.ParseExact(name, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (name.SequenceCompareTo(latest) > 0)
+                latest = name;
+        }
+
+        return latest.IsEmpty ? null : latest.ToString();
     }
 
     /// <summary>
@@ -149,8 +167,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -171,8 +188,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
@@ -187,13 +203,11 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         }
     }
 
-    private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
+    private async ValueTask BuildAndPush(string gitDirectory, string srcDirectory, CancellationToken cancellationToken)
     {
-        string projFilePath = Path.Combine(gitDirectory, "src", Constants.Library, $"{Constants.Library}.csproj");
+        string projFilePath = Path.Combine(srcDirectory, Constants.Library + ".csproj");
 
-        await _dotnetUtil.Restore(projFilePath, cancellationToken: cancellationToken);
-
-        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", false, cancellationToken: cancellationToken);
+        bool successful = await _dotnetUtil.Build(projFilePath, true, "Release", restore: true, cancellationToken: cancellationToken);
 
         if (!successful)
         {
